@@ -331,6 +331,50 @@ def listar_expedientes_individuales():
     return resultados
 
 
+def abrir_expediente_individual(nombre_interno):
+    """Como leer_expediente_individual(), pero en vez de cargar todo el archivo
+    en memoria regresa (generador_de_trozos, tamaño_en_bytes), o None si no
+    existe. Es para poder mandar ZIP grandes: Cloud Run rechaza con un 500 las
+    respuestas normales de más de 32 MiB, pero no las que se mandan por
+    trozos (streaming)."""
+    if (
+        not nombre_interno
+        or "/" in nombre_interno
+        or ".." in nombre_interno
+        or not nombre_interno.endswith((".xlsx", ".zip"))
+    ):
+        return None
+    tam_trozo = 1024 * 1024
+    if GCS_BUCKET_EXPEDIENTES:
+        bucket = _cliente_gcs().bucket(GCS_BUCKET_EXPEDIENTES)
+        blob = bucket.get_blob(f"individuales/{nombre_interno}")
+        if blob is None:
+            return None
+
+        def trozos_gcs():
+            with blob.open("rb", chunk_size=4 * tam_trozo) as fh:
+                while True:
+                    trozo = fh.read(tam_trozo)
+                    if not trozo:
+                        break
+                    yield trozo
+
+        return trozos_gcs(), blob.size
+    ruta = os.path.join(ALMACEN_LOCAL_DIR, nombre_interno)
+    if not os.path.isfile(ruta):
+        return None
+
+    def trozos_local():
+        with open(ruta, "rb") as fh:
+            while True:
+                trozo = fh.read(tam_trozo)
+                if not trozo:
+                    break
+                yield trozo
+
+    return trozos_local(), os.path.getsize(ruta)
+
+
 def leer_expediente_individual(nombre_interno):
     """Regresa los bytes de un archivo guardado (el Excel de un expediente,
     o el ZIP de sus documentos originales), o None si no existe (ya se
@@ -1148,15 +1192,19 @@ def descargas():
 @app.route("/descargas/archivo/<nombre_interno>", methods=["GET"])
 @requiere_login
 def descargar_archivo(nombre_interno):
-    datos = leer_expediente_individual(nombre_interno)
-    if datos is None:
+    abierto = abrir_expediente_individual(nombre_interno)
+    if abierto is None:
         return "Archivo no encontrado (puede que ya se haya eliminado automáticamente después de 30 días).", 404
+    trozos, _tamano = abierto
     if nombre_interno.endswith(".zip"):
         mimetype = "application/zip"
     else:
         mimetype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    # Se manda por trozos y SIN Content-Length a propósito: Cloud Run rechaza
+    # (500) las respuestas de más de 32 MiB con tamaño fijo, pero acepta las
+    # que van por trozos.
     return Response(
-        datos,
+        stream_with_context(trozos),
         mimetype=mimetype,
         headers={"Content-Disposition": f'attachment; filename="{nombre_interno}"'},
     )
