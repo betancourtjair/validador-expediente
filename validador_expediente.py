@@ -81,6 +81,7 @@ import argparse
 import datetime
 import difflib
 import io
+import math
 import os
 import re
 import sys
@@ -363,6 +364,37 @@ def _corrige_rotacion(imagen):
     return imagen
 
 
+# Tope de píxeles al decodificar una imagen incrustada en un PDF. Una hoja
+# carta escaneada a 600 dpi son ~34 MP; arriba de eso no mejora el OCR y sí
+# revienta la memoria: caso real (diciembre 2026), un PDF con una sola imagen
+# de 139 MP (13000 x 10700) hizo que el servidor pasara de los 2 GiB y Cloud
+# Run lo reiniciara a media validación (el candidato veía "el servidor cerró
+# la conexión" en cada reintento).
+MAX_PIXELES_IMAGEN_INCRUSTADA = 24_000_000
+
+
+def _abrir_imagen_acotada(datos, max_pixeles=MAX_PIXELES_IMAGEN_INCRUSTADA):
+    """Abre una imagen (bytes de un JPEG/PNG...) en RGB sin pasarse de
+    'max_pixeles'. Si es más grande, la reduce al decodificarla: en JPEG
+    (lo normal en escaneos de celular) se decodifica ya a escala 1/2, 1/4 o
+    1/8 con Image.draft, sin pasar nunca por la imagen completa; en otros
+    formatos se decodifica y se reduce enseguida, antes de convertir a RGB
+    (que triplicaría la memoria)."""
+    imagen = Image.open(io.BytesIO(datos))
+    ancho, alto = imagen.size
+    if ancho * alto > max_pixeles:
+        factor = int(math.ceil(math.sqrt(ancho * alto / max_pixeles)))
+        try:
+            imagen.draft("RGB", (max(1, ancho // factor), max(1, alto // factor)))
+        except Exception:
+            pass
+        imagen.load()
+        px = imagen.size[0] * imagen.size[1]
+        if px > max_pixeles:
+            imagen = imagen.reduce(int(math.ceil(math.sqrt(px / max_pixeles))))
+    return imagen.convert("RGB")
+
+
 def _extraer_imagenes_incrustadas(ruta, indice_pagina):
     """Extrae, tal cual, las imágenes que ya vienen incrustadas en el PDF
     para esa página (JPEG/PNG originales) -sin volver a renderizar la
@@ -407,7 +439,7 @@ def _extraer_imagenes_incrustadas(ruta, indice_pagina):
                     continue
                 try:
                     datos = im["stream"].get_data()
-                    imagen = Image.open(io.BytesIO(datos)).convert("RGB")
+                    imagen = _abrir_imagen_acotada(datos)
                     if giro in (90, 180, 270):
                         imagen = imagen.rotate(-giro, expand=True)
                     imagenes.append(imagen)
