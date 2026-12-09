@@ -395,6 +395,37 @@ def _abrir_imagen_acotada(datos, max_pixeles=MAX_PIXELES_IMAGEN_INCRUSTADA):
     return imagen.convert("RGB")
 
 
+# Tope de píxeles al rasterizar UNA página para OCR. Una hoja carta a 300 dpi
+# son 8.4 MP; un PDF con la página declarada en tamaño gigante (planos,
+# escaneos con MediaBox enorme) a 300 dpi daba ~90 MP (caso real del 8 de
+# diciembre de 2026: DecompressionBombWarning de 89 MP y reinicio por memoria).
+MAX_PIXELES_PAGINA_RENDER = 30_000_000
+
+
+def _dpi_seguro(ruta, indice_pagina, dpi, max_pixeles=MAX_PIXELES_PAGINA_RENDER):
+    """Baja 'dpi' si renderizar esa página a ese dpi pasaría de 'max_pixeles'."""
+    try:
+        with pdfplumber.open(ruta) as pdf:
+            pag = pdf.pages[indice_pagina]
+            ancho_pt, alto_pt = float(pag.width), float(pag.height)
+    except Exception:
+        return dpi
+    if ancho_pt <= 0 or alto_pt <= 0:
+        return dpi
+    pixeles = (ancho_pt / 72.0 * dpi) * (alto_pt / 72.0 * dpi)
+    if pixeles <= max_pixeles:
+        return dpi
+    return max(30, int(dpi * math.sqrt(max_pixeles / pixeles)))
+
+
+def _rasterizar_pagina(ruta, indice_pagina, dpi, **kwargs):
+    """convert_from_path de una sola página con el dpi acotado por tamaño."""
+    return convert_from_path(
+        ruta, dpi=_dpi_seguro(ruta, indice_pagina, dpi),
+        first_page=indice_pagina + 1, last_page=indice_pagina + 1, **kwargs
+    )
+
+
 def _extraer_imagenes_incrustadas(ruta, indice_pagina):
     """Extrae, tal cual, las imágenes que ya vienen incrustadas en el PDF
     para esa página (JPEG/PNG originales) -sin volver a renderizar la
@@ -691,7 +722,7 @@ def _ocr_reforzado_candidatos(ruta, indice_pagina, campos_ok=None):
     imagenes = [] if sin_mapeo else _extraer_imagenes_incrustadas(ruta, indice_pagina)
     if not imagenes:
         try:
-            pag = convert_from_path(ruta, dpi=300, first_page=indice_pagina + 1, last_page=indice_pagina + 1)
+            pag = _rasterizar_pagina(ruta, indice_pagina, 300)
             imagenes = [pag[0].convert("RGB")] if pag else []
         except Exception:
             imagenes = []
@@ -817,9 +848,7 @@ def extraer_texto_pdf(ruta):
         reintentar = []
         for i in necesita_ocr:
             try:
-                imagenes_pagina = convert_from_path(
-                    ruta, dpi=200, first_page=i + 1, last_page=i + 1, grayscale=True
-                )
+                imagenes_pagina = _rasterizar_pagina(ruta, i, 200, grayscale=True)
             except Exception as e:
                 imagenes_pagina = []
                 print(f"  [aviso] no se pudo rasterizar la página {i+1} para OCR ({e})", file=sys.stderr)
@@ -877,9 +906,7 @@ def extraer_texto_pdf(ruta):
             # -y solo se rasteriza en HD- si la imagen incrustada no bastó.
             if not terminar:
                 try:
-                    imagenes_pagina_hd = convert_from_path(
-                        ruta, dpi=300, first_page=i + 1, last_page=i + 1, grayscale=True
-                    )
+                    imagenes_pagina_hd = _rasterizar_pagina(ruta, i, 300, grayscale=True)
                 except Exception as e:
                     imagenes_pagina_hd = []
                     print(f"  [aviso] no se pudo rasterizar en HD la página {i+1} para OCR ({e})", file=sys.stderr)
@@ -940,9 +967,7 @@ def _ocr_hd_forzado(ruta, indice_pagina=0, todas_las_variantes=False):
     así que conviene probar el patrón contra las 4 en vez de solo la de
     mayor confianza general."""
     try:
-        imagenes_hd = convert_from_path(
-            ruta, dpi=300, first_page=indice_pagina + 1, last_page=indice_pagina + 1, grayscale=True
-        )
+        imagenes_hd = _rasterizar_pagina(ruta, indice_pagina, 300, grayscale=True)
     except Exception as e:
         print(f"  [aviso] no se pudo rasterizar en HD (forzado) la página {indice_pagina+1} ({e})", file=sys.stderr)
         return [] if todas_las_variantes else ""
