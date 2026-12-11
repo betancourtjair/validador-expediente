@@ -457,6 +457,9 @@ ESTILOS = """
   table.descargas a{font-weight:600;}
   .acciones-descarga{display:flex;flex-direction:column;gap:4px;}
   .vacio{color:#777;font-size:.9rem;padding:10px 0;}
+  .buscador-descargas{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px;}
+  .buscador-descargas input[type=text]{flex:1 1 280px;width:auto;}
+  .buscador-conteo{color:#555;font-size:.82rem;white-space:nowrap;}
   .aviso-info{background:#f5f0fa;border:1px solid #d9c7ec;border-radius:8px;padding:10px 14px;font-size:.85rem;margin-bottom:16px;color:#3c1053;}
 """
 
@@ -1129,11 +1132,18 @@ CONTENIDO_DESCARGAS = """
   "Candidatos varios", con el nombre de quien subió la tanda). Se eliminan
   automáticamente 30 días después de haberse generado.
 </div>
+{% if archivos %}
+<div class="buscador-descargas">
+  <input type="text" id="buscador" placeholder="Buscar por nombre, apellido, reclutador o fecha (ej. diego rivera)"
+         autocomplete="off" aria-label="Buscar expediente">
+  <span id="buscador-conteo" class="buscador-conteo"></span>
+</div>
+{% endif %}
 <table class="descargas">
   <thead><tr><th>Candidato</th><th>Reclutador</th><th>Generado</th><th></th></tr></thead>
   <tbody>
   {% for archivo in archivos %}
-    <tr>
+    <tr class="fila-expediente">
       <td>{{ archivo.candidato }}</td>
       <td>{{ archivo.reclutador or "—" }}</td>
       <td>{{ archivo.fecha_texto }}</td>
@@ -1149,8 +1159,52 @@ CONTENIDO_DESCARGAS = """
   {% else %}
     <tr><td colspan="4" class="vacio">Todavía no hay expedientes guardados.</td></tr>
   {% endfor %}
+    <tr id="sin-resultados" style="display:none"><td colspan="4" class="vacio">Ningún expediente coincide con la búsqueda.</td></tr>
   </tbody>
 </table>
+<script>
+(function () {
+  var caja = document.getElementById("buscador");
+  if (!caja) return;
+  var conteo = document.getElementById("buscador-conteo");
+  var sinResultados = document.getElementById("sin-resultados");
+  var filas = Array.prototype.slice.call(document.querySelectorAll("tr.fila-expediente"));
+
+  // Minúsculas y sin acentos (López = lopez), para que se encuentre igual
+  // sin importar cómo se escribió el nombre.
+  function normalizar(texto) {
+    return (texto || "").toLowerCase().normalize("NFD").replace(/[\\u0300-\\u036f]/g, "");
+  }
+
+  // Texto buscable de cada fila: candidato, reclutador y fecha (se excluye
+  // la columna de enlaces de descarga).
+  var textos = filas.map(function (fila) {
+    var celdas = fila.querySelectorAll("td");
+    var partes = [];
+    for (var i = 0; i < celdas.length - 1; i++) partes.push(celdas[i].textContent);
+    return normalizar(partes.join(" "));
+  });
+
+  function filtrar() {
+    // Cada palabra escrita debe aparecer en algún lugar de la fila, en
+    // cualquier orden: "diego rivera" encuentra "Rivera López Diego Joshua".
+    var palabras = normalizar(caja.value).split(/\\s+/).filter(Boolean);
+    var visibles = 0;
+    filas.forEach(function (fila, i) {
+      var coincide = palabras.every(function (p) { return textos[i].indexOf(p) !== -1; });
+      fila.style.display = coincide ? "" : "none";
+      if (coincide) visibles++;
+    });
+    sinResultados.style.display = (visibles === 0 && filas.length > 0) ? "" : "none";
+    conteo.textContent = palabras.length
+      ? visibles + " de " + filas.length + " expedientes"
+      : filas.length + " expedientes";
+  }
+
+  caja.addEventListener("input", filtrar);
+  filtrar();
+})();
+</script>
 """
 
 
