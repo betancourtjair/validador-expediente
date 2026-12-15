@@ -395,6 +395,62 @@ def _abrir_imagen_acotada(datos, max_pixeles=MAX_PIXELES_IMAGEN_INCRUSTADA):
     return imagen.convert("RGB")
 
 
+# Las fotos y capturas de pantalla (JPG/PNG...) que sube un candidato desde el
+# celular se convierten a PDF de una página antes de validarlas, porque todo el
+# resto del flujo (texto nativo, OCR, reforzado) trabaja sobre PDF. Caso real
+# (15 de diciembre de 2026): un candidato subió 6 capturas PNG, el validador
+# las trató como PDF, no pudo leer ninguna y el Excel salió casi vacío.
+MAX_LADO_IMAGEN_A_PDF = 3200   # píxeles del lado más largo; arriba de esto no mejora el OCR
+LADO_LARGO_PAGINA_PULGADAS = 11.0
+
+
+def es_pdf(ruta):
+    """True si el archivo empieza como un PDF (la firma '%PDF-' puede venir
+    precedida de unos pocos bytes basura, que los lectores de PDF toleran)."""
+    try:
+        with open(ruta, "rb") as fh:
+            return b"%PDF-" in fh.read(1024)
+    except OSError:
+        return False
+
+
+def convertir_imagen_a_pdf(ruta_origen, ruta_pdf):
+    """Convierte una imagen (JPG, PNG, WEBP, BMP, TIFF...) en un PDF de una
+    página, respetando la orientación EXIF del celular y sin pasarse de memoria
+    (ver _abrir_imagen_acotada). Regresa True si se pudo; False si el archivo
+    no es una imagen que Pillow sepa abrir (por ejemplo HEIC o un archivo
+    dañado), en cuyo caso no se crea nada."""
+    try:
+        with open(ruta_origen, "rb") as fh:
+            datos = fh.read()
+        imagen = _abrir_imagen_acotada(datos)
+        try:
+            imagen = ImageOps.exif_transpose(imagen) or imagen
+        except Exception:
+            pass
+        ancho, alto = imagen.size
+        if ancho < 1 or alto < 1:
+            return False
+        lado = max(ancho, alto)
+        if lado > MAX_LADO_IMAGEN_A_PDF:
+            escala = MAX_LADO_IMAGEN_A_PDF / float(lado)
+            imagen = imagen.resize((max(1, int(ancho * escala)), max(1, int(alto * escala))), Image.LANCZOS)
+            ancho, alto = imagen.size
+            lado = max(ancho, alto)
+        # La página queda de ~11 pulgadas de lado largo (como una carta); así
+        # el rasterizado a 200/300 dpi del OCR da un tamaño de imagen razonable.
+        resolucion = max(36.0, lado / LADO_LARGO_PAGINA_PULGADAS)
+        imagen.save(ruta_pdf, "PDF", resolution=resolucion)
+        return os.path.isfile(ruta_pdf) and os.path.getsize(ruta_pdf) > 0
+    except Exception:
+        if os.path.exists(ruta_pdf):
+            try:
+                os.remove(ruta_pdf)
+            except OSError:
+                pass
+        return False
+
+
 # Tope de píxeles al rasterizar UNA página para OCR. Una hoja carta a 300 dpi
 # son 8.4 MP; un PDF con la página declarada en tamaño gigante (planos,
 # escaneos con MediaBox enorme) a 300 dpi daba ~90 MP (caso real del 8 de
