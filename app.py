@@ -490,6 +490,9 @@ ESTILOS = """
   table.descargas th{color:#555;font-size:.78rem;text-transform:uppercase;letter-spacing:.03em;}
   table.descargas a{font-weight:600;}
   .acciones-descarga{display:flex;flex-direction:column;gap:4px;}
+  .acciones-descarga form{margin:0;}
+  .acciones-descarga button{background:none;border:none;padding:0;color:var(--fpt-morado);text-decoration:underline;font-size:inherit;font-weight:400;cursor:pointer;}
+  .acciones-descarga button:hover:not(:disabled){background:none;color:var(--fpt-morado-oscuro);}
   .vacio{color:#777;font-size:.9rem;padding:10px 0;}
   .buscador-descargas{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px;}
   .buscador-descargas input[type=text]{flex:1 1 280px;width:auto;}
@@ -1222,6 +1225,10 @@ CONTENIDO_DESCARGAS = """
           <a href="/descargas/archivo/{{ archivo.nombre_interno }}">Descarga reporte</a>
           {% if archivo.zip_disponible %}
             <a href="/descargas/archivo/{{ archivo.zip_disponible }}">Descargar documentos</a>
+            <form method="post" action="/descargas/reprocesar/{{ archivo.nombre_interno }}"
+                  onsubmit="return confirm('¿Volver a leer los documentos de este expediente y reemplazar su reporte? Puede tardar un minuto.');">
+              <button type="submit">Reprocesar</button>
+            </form>
           {% endif %}
         </div>
       </td>
@@ -1331,6 +1338,180 @@ def descargar_archivo(nombre_interno):
         stream_with_context(trozos),
         mimetype=mimetype,
         headers={"Content-Disposition": f'attachment; filename="{nombre_interno}"'},
+    )
+
+
+def _datos_candidato_de_excel(ruta_xlsx, nombre_por_defecto):
+    """Recupera los datos que el candidato escribió en el formulario (e-mail,
+    nacionalidad, estado civil, teléfono) leyéndolos del encabezado del Excel
+    de su expediente, que es donde se guardan (no se guardan aparte)."""
+    candidato = {"nombre": nombre_por_defecto, "rfc": "", "curp": "", "email": "",
+                 "nacionalidad": "", "estado_civil": "", "telefono": ""}
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(ruta_xlsx, read_only=True, data_only=True)
+        for ws in wb.worksheets:
+            for (texto,) in ws.iter_rows(min_row=1, max_row=8, max_col=1, values_only=True):
+                if not isinstance(texto, str):
+                    continue
+                if texto.startswith("Candidato: "):
+                    candidato["nombre"] = texto[len("Candidato: "):].strip() or nombre_por_defecto
+                m = re.match(r"E-mail: (.*?)\s{2,}Nacionalidad: (.*?)\s{2,}Estado civil: (.*?)\s{2,}Teléfono: (.*)$", texto)
+                if m:
+                    for clave, valor in zip(("email", "nacionalidad", "estado_civil", "telefono"), m.groups()):
+                        valor = valor.strip()
+                        candidato[clave] = "" if valor in ("", "—") else valor
+                    wb.close()
+                    return candidato
+        wb.close()
+    except Exception as e:
+        print(f"[reprocesar] no se pudieron leer los datos del Excel anterior: {e}", file=sys.stderr, flush=True)
+    return candidato
+
+
+def reprocesar_expediente(nombre_interno):
+    """Vuelve a leer los documentos originales guardados en el ZIP de un
+    expediente (fotos o PDF tal como los subió el candidato), los valida con
+    el código actual y REEMPLAZA el Excel del expediente conservando su mismo
+    nombre interno (y por lo tanto su folio). Sirve cuando un expediente se
+    procesó mal (por ejemplo, capturas de pantalla que antes no se podían
+    leer) y no se quiere pedirle al candidato que lo suba otra vez. El Excel
+    anterior se respalda en el bucket (carpeta 'respaldo_reprocesos/'). Regresa
+    un dict con el resumen. Lanza ValueError con un mensaje legible si no se
+    puede."""
+    if not nombre_interno or not nombre_interno.endswith(".xlsx"):
+        raise ValueError("Nombre de expediente no válido.")
+    datos_xlsx = leer_expediente_individual(nombre_interno)
+    if datos_xlsx is None:
+        raise ValueError("No se encontró el expediente (puede que ya se haya eliminado).")
+    datos_zip = leer_expediente_individual(nombre_interno[: -len(".xlsx")] + ".zip")
+    if datos_zip is None:
+        raise ValueError("Este expediente no tiene ZIP de documentos originales; no hay nada que reprocesar.")
+
+    tmp = tempfile.mkdtemp(prefix="reproceso_")
+    try:
+        ruta_anterior = os.path.join(tmp, "anterior.xlsx")
+        with open(ruta_anterior, "wb") as fh:
+            fh.write(datos_xlsx)
+        candidato = _datos_candidato_de_excel(ruta_anterior, nombre_interno)
+        nombre = candidato["nombre"]
+
+        carpeta = os.path.join(tmp, "docs")
+        os.makedirs(carpeta)
+        ruta_zip = os.path.join(tmp, "originales.zip")
+        with open(ruta_zip, "wb") as fh:
+            fh.write(datos_zip)
+        rutas = []
+        with zipfile.ZipFile(ruta_zip) as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            if sum(i.file_size for i in infos) > 300 * 1024 * 1024:
+                raise ValueError("El ZIP es demasiado grande para reprocesarlo aquí.")
+            for info in infos:
+                base = _nombre_pdf_seguro(info.filename)
+                if not base:
+                    continue
+                destino = os.path.join(carpeta, base)
+                raiz, ext = os.path.splitext(destino)
+                n = 2
+                while os.path.exists(destino):
+                    destino = f"{raiz}_{n}{ext}"
+                    n += 1
+                with zf.open(info) as origen, open(destino, "wb") as salida_doc:
+                    shutil.copyfileobj(origen, salida_doc)
+                rutas.append(destino)
+        if not rutas:
+            raise ValueError("El ZIP de este expediente está vacío.")
+
+        rutas, originales_por_ruta, convertidas, sin_convertir = _convertir_imagenes_a_pdf(rutas, {})
+        filas, procesados = [], []
+        for ruta in rutas:
+            try:
+                fila = ve.procesar_documento(ruta, nombre, categoria_forzada=None)
+            except Exception as e:
+                fila = {"archivo": os.path.basename(ruta), "categoria_clave": "ERROR",
+                        "categoria": "Error al procesar", "num_paginas": 0, "uso_ocr": False,
+                        "legible": False, "texto_muestra": "", "nombre_coincide": None,
+                        "detalle": f"Error: {e}"}
+            if fila.get("categoria_clave") != ve.ACTA_IGNORADA:
+                filas.append(fila)
+                procesados.append((ruta, fila))
+        checklist, extra = ve.construir_reporte(candidato, filas)
+        ruta_nuevo = os.path.join(tmp, "expediente.xlsx")
+        ve.generar_excel(candidato, filas, checklist, extra, ruta_nuevo)
+        tam_nuevo = os.path.getsize(ruta_nuevo)
+
+        # Respaldo del Excel anterior (solo en el bucket) y reemplazo verificado.
+        if GCS_BUCKET_EXPEDIENTES:
+            try:
+                marca = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                _cliente_gcs().bucket(GCS_BUCKET_EXPEDIENTES).blob(
+                    f"respaldo_reprocesos/{marca}_{nombre_interno}"
+                ).upload_from_filename(ruta_anterior, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            except Exception as e:
+                print(f"[reprocesar] AVISO: no se pudo respaldar el Excel anterior: {e}", file=sys.stderr, flush=True)
+        _guardar_archivo_individual(
+            ruta_nuevo, nombre_interno, nombre,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        if not verificar_guardado(nombre_interno, tam_nuevo):
+            raise ValueError("No se pudo verificar el nuevo reporte en el almacén; el reporte anterior sigue como estaba o está en el respaldo.")
+
+        documentos = []
+        for ruta, fila in procesados:
+            documentos.append({
+                "archivo": os.path.basename(originales_por_ruta.get(ruta, ruta)),
+                "categoria": fila.get("categoria") or "—",
+                "legible": bool(fila.get("legible")),
+            })
+        faltantes = [item["categoria"] for item in checklist if item.get("obligatorio") and not item.get("recibido")]
+        print(f"[reprocesar] '{nombre}' ({nombre_interno}): {len(documentos)} documento(s), "
+              f"{sum(1 for d in documentos if d['legible'])} legible(s), faltan {len(faltantes)}",
+              file=sys.stderr, flush=True)
+        return {"nombre": nombre, "folio": folio_de_expediente(nombre_interno),
+                "documentos": documentos, "faltantes": faltantes,
+                "sin_convertir": sin_convertir}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+CONTENIDO_REPROCESO = """
+<h1>Reprocesar expediente</h1>
+{% if error %}
+  <div class="aviso-info" style="background:#fdecea;border-color:#f5c2be;color:#8a1c14;">{{ error }}</div>
+{% else %}
+  <div class="aviso-info">Listo: se volvieron a leer los documentos de <strong>{{ r.nombre }}</strong>
+  y el reporte fue reemplazado (folio {{ r.folio or "—" }}).</div>
+  <p><strong>Documentos leídos ({{ r.documentos|length }}):</strong></p>
+  <ul>
+  {% for d in r.documentos %}
+    <li>{{ d.categoria }} — {{ d.archivo }}{% if not d.legible %} <em>(no se pudo leer)</em>{% endif %}</li>
+  {% endfor %}
+  </ul>
+  {% if r.faltantes %}
+    <p><strong>Faltan documentos obligatorios:</strong> {{ r.faltantes|join(", ") }}.</p>
+  {% endif %}
+  {% if r.sin_convertir %}
+    <p>No se pudieron abrir (formato no compatible): {{ r.sin_convertir|join(", ") }}.</p>
+  {% endif %}
+{% endif %}
+<p><a href="/descargas">Volver a Documentos</a></p>
+"""
+
+
+@app.route("/descargas/reprocesar/<nombre_interno>", methods=["POST"])
+@requiere_login
+def reprocesar(nombre_interno):
+    resultado, error = None, None
+    try:
+        resultado = reprocesar_expediente(nombre_interno)
+    except ValueError as e:
+        error = str(e)
+    except Exception as e:
+        print(f"[reprocesar] ERROR inesperado con '{nombre_interno}': {e}", file=sys.stderr, flush=True)
+        error = f"Ocurrió un error al reprocesar: {e}"
+    return render_template_string(
+        _envolver_pagina("descargas", "Reprocesar expediente — Validador de Expediente", CONTENIDO_REPROCESO),
+        r=resultado, error=error,
     )
 
 
