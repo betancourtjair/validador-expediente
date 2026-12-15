@@ -301,6 +301,7 @@ def listar_expedientes_individuales():
                 "fecha": fecha,
                 "zip_disponible": nombre_interno_zip if nombre_interno_zip in nombres_zip else None,
                 "reclutador": metadatos.get("reclutador") or None,
+                "folio": folio_de_expediente(nombre_interno),
             })
     else:
         for nombre_archivo in os.listdir(ALMACEN_LOCAL_DIR):
@@ -326,9 +327,42 @@ def listar_expedientes_individuales():
                 "fecha": datetime.datetime.fromtimestamp(os.path.getmtime(ruta)),
                 "zip_disponible": nombre_interno_zip if zip_existe else None,
                 "reclutador": reclutador,
+                "folio": folio_de_expediente(nombre_archivo),
             })
     resultados.sort(key=lambda r: r["fecha"], reverse=True)
     return resultados
+
+
+_NOMBRE_INTERNO_RE = re.compile(r"^(\d{8})_(\d{6})_")
+
+
+def folio_de_expediente(nombre_interno):
+    """Folio corto que ve el candidato al terminar su carga y que el equipo de
+    reclutamiento puede buscar en Documentos. Se deriva del nombre interno del
+    archivo (fecha y hora de guardado, en UTC), así que no hace falta guardarlo
+    aparte y también existe para los expedientes de antes de este cambio.
+    Ejemplo: '20261215_175219_Alan_...xlsx' -> 'FPT-20261215-175219'."""
+    m = _NOMBRE_INTERNO_RE.match(nombre_interno or "")
+    return f"FPT-{m.group(1)}-{m.group(2)}" if m else ""
+
+
+def verificar_guardado(nombre_interno, tam_esperado=None):
+    """Vuelve a consultar el almacén (bucket, o disco en pruebas locales) para
+    comprobar que el archivo recién guardado de verdad existe y, si se da
+    tam_esperado, que pesa exactamente eso. Se usa antes de decirle al
+    candidato 'Listo': así nunca se confirma algo que no quedó guardado."""
+    try:
+        if GCS_BUCKET_EXPEDIENTES:
+            blob = _cliente_gcs().bucket(GCS_BUCKET_EXPEDIENTES).get_blob(f"individuales/{nombre_interno}")
+            tam = blob.size if blob is not None else None
+        else:
+            ruta = os.path.join(ALMACEN_LOCAL_DIR, nombre_interno)
+            tam = os.path.getsize(ruta) if os.path.isfile(ruta) else None
+        if tam is None or tam <= 0:
+            return False
+        return tam_esperado is None or tam == tam_esperado
+    except Exception:
+        return False
 
 
 def abrir_expediente_individual(nombre_interno):
@@ -434,7 +468,7 @@ ESTILOS = """
   button{background:var(--fpt-morado);color:#fff;border:none;padding:12px 22px;border-radius:8px;font-size:1rem;font-weight:600;cursor:pointer;font-family:inherit;}
   button:hover:not(:disabled){background:var(--fpt-morado-oscuro);}
   button:disabled{opacity:.6;cursor:not-allowed;}
-  #estado,#estadoLote{margin-top:14px;font-size:.9rem;font-weight:600;min-height:1.2em;}
+  #estado,#estadoLote{margin-top:14px;font-size:.9rem;font-weight:600;min-height:1.2em;white-space:pre-line;}
   #barraContenedor,#barraContenedorLote{margin-top:12px;display:none;}
   progress{width:100%;height:16px;border-radius:8px;overflow:hidden;}
   progress::-webkit-progress-bar{background:#ece4f3;border-radius:8px;}
@@ -544,9 +578,35 @@ function configurarFormularioConProgreso(opciones) {
   var barraTexto = document.getElementById(opciones.barraTextoId);
   var textoBoton = boton.textContent;
   var yaTermino = false;
+  var enCurso = false;
+
+  // Avisa al servidor (queda en sus registros como "[cliente] ...") qué le
+  // pasa a este candidato en su teléfono: cuándo empezó a enviar, si la
+  // pestaña se fue a segundo plano a media subida, qué error se le mostró y
+  // si vio el "Listo". Así, cuando alguien dice "yo ya lo subí", se puede
+  // distinguir entre "nunca llegó al servidor" y "llegó y no se encontró".
+  // Se usa sendBeacon porque sigue funcionando aunque la página se cierre o
+  // la conexión esté fallando. Solo se manda el nombre que escribió, nunca el
+  // correo ni el teléfono.
+  function avisarServidor(texto) {
+    try {
+      var campoNombre = form.elements["nombre"];
+      var nombreCand = ((campoNombre && campoNombre.value) || "").trim().slice(0, 80);
+      var mensaje = "[" + (nombreCand || "sin nombre") + "] " + texto + " | " + navigator.userAgent;
+      navigator.sendBeacon("/error_cliente", mensaje.slice(0, 600));
+    } catch (e) { /* solo diagnóstico */ }
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (enCurso && !yaTermino && document.visibilityState === "hidden") {
+      avisarServidor("la pestaña pasó a segundo plano durante la subida (pantalla bloqueada o cambio de app)");
+    }
+  });
 
   function terminar(mensaje, esError) {
     yaTermino = true;
+    enCurso = false;
+    if (esError) avisarServidor("ERROR mostrado al candidato: " + String(mensaje).slice(0, 240));
     estado.style.color = esError ? "#b3261e" : "#0f6b4c";
     estado.textContent = mensaje;
     barraContenedor.style.display = "none";
@@ -583,6 +643,8 @@ function configurarFormularioConProgreso(opciones) {
         window.URL.revokeObjectURL(url);
       }
 
+      avisarServidor("el candidato vio la confirmación" + (info.folio ? " (folio " + info.folio + ")" : ""));
+
       // Limpia todos los campos y archivos seleccionados para la siguiente carga.
       form.reset();
       terminar(info.mensaje || ("Listo: se descargó " + (info.nombre_archivo || "expediente.xlsx") + ". El formulario ya está limpio para la siguiente carga."), false);
@@ -615,6 +677,11 @@ function configurarFormularioConProgreso(opciones) {
     var totalBytesSeleccion = 0;
     entradas.forEach(function (par) { if (esArchivo(par[1])) totalBytesSeleccion += par[1].size; });
     var mb = (totalBytesSeleccion / 1048576).toFixed(1);
+
+    yaTermino = false;
+    enCurso = true;
+    var nArchivosSel = entradas.filter(function (par) { return esArchivo(par[1]) && par[1].size; }).length;
+    avisarServidor("intento de envío iniciado; archivos=" + nArchivosSel + "; tamaño=" + mb + "MB");
 
     function esperar(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
 
@@ -920,9 +987,11 @@ Excel con el resultado.</p>
 CONTENIDO_INDIVIDUAL = """
 <h1>Carga individual de documentos</h1>
 <div class="aviso-info">
-  Sube tus documentos en PDF. Al terminar, tu expediente queda guardado
-  para que el equipo de reclutamiento lo revise — no se descarga nada en
-  este paso.
+  Sube tus documentos en PDF (o como foto/captura en JPG o PNG, que se
+  convierte sola a PDF). Al terminar, tu expediente queda guardado para que
+  el equipo de reclutamiento lo revise — no se descarga nada en este paso.
+  Cuando termine, verás un <strong>folio</strong> y la lista de lo que
+  recibimos: toma captura de esa pantalla por si necesitas confirmar tu envío.
 </div>
 <div id="avisoTamanoIndividual"></div>
 <form method="post" action="/validar" enctype="multipart/form-data" id="formValidador">
@@ -949,7 +1018,7 @@ CONTENIDO_INDIVIDUAL = """
   {% for campo, etiqueta, obligatorio in documentos %}
   <div class="doc {{ 'req' if obligatorio else '' }}">
     <label>{{ etiqueta }} {% if not obligatorio %}<span class="tag">Opcional</span>{% endif %}</label>
-    <input type="file" name="{{ campo }}" accept="application/pdf">
+    <input type="file" name="{{ campo }}" accept="application/pdf,image/*">
   </div>
   {% endfor %}
   <!-- "Otros documentos adicionales" oculto a petición del equipo de FPT
@@ -959,7 +1028,7 @@ CONTENIDO_INDIVIDUAL = """
        de seleccionar archivos. -->
   <div class="campo oculto">
     <label>Otros documentos adicionales (puedes seleccionar varios)</label>
-    <input type="file" name="otros" multiple accept="application/pdf">
+    <input type="file" name="otros" multiple accept="application/pdf,image/*">
   </div>
   <button type="submit" id="btnSubmit">Enviar documentos</button>
   <div id="estado"></div>
@@ -1134,18 +1203,19 @@ CONTENIDO_DESCARGAS = """
 </div>
 {% if archivos %}
 <div class="buscador-descargas">
-  <input type="text" id="buscador" placeholder="Buscar por nombre, apellido, reclutador o fecha (ej. diego rivera)"
+  <input type="text" id="buscador" placeholder="Buscar por nombre, apellido, folio, reclutador o fecha (ej. diego rivera)"
          autocomplete="off" aria-label="Buscar expediente">
   <span id="buscador-conteo" class="buscador-conteo"></span>
 </div>
 {% endif %}
 <table class="descargas">
-  <thead><tr><th>Candidato</th><th>Reclutador</th><th>Generado</th><th></th></tr></thead>
+  <thead><tr><th>Candidato</th><th>Reclutador</th><th>Folio</th><th>Generado</th><th></th></tr></thead>
   <tbody>
   {% for archivo in archivos %}
     <tr class="fila-expediente">
       <td>{{ archivo.candidato }}</td>
       <td>{{ archivo.reclutador or "—" }}</td>
+      <td>{{ archivo.folio or "—" }}</td>
       <td>{{ archivo.fecha_texto }}</td>
       <td>
         <div class="acciones-descarga">
@@ -1157,9 +1227,9 @@ CONTENIDO_DESCARGAS = """
       </td>
     </tr>
   {% else %}
-    <tr><td colspan="4" class="vacio">Todavía no hay expedientes guardados.</td></tr>
+    <tr><td colspan="5" class="vacio">Todavía no hay expedientes guardados.</td></tr>
   {% endfor %}
-    <tr id="sin-resultados" style="display:none"><td colspan="4" class="vacio">Ningún expediente coincide con la búsqueda.</td></tr>
+    <tr id="sin-resultados" style="display:none"><td colspan="5" class="vacio">Ningún expediente coincide con la búsqueda.</td></tr>
   </tbody>
 </table>
 <script>
@@ -1176,8 +1246,8 @@ CONTENIDO_DESCARGAS = """
     return (texto || "").toLowerCase().normalize("NFD").replace(/[\\u0300-\\u036f]/g, "");
   }
 
-  // Texto buscable de cada fila: candidato, reclutador y fecha (se excluye
-  // la columna de enlaces de descarga).
+  // Texto buscable de cada fila: candidato, reclutador, folio y fecha (se
+  // excluye la columna de enlaces de descarga).
   var textos = filas.map(function (fila) {
     var celdas = fila.querySelectorAll("td");
     var partes = [];
@@ -1304,7 +1374,39 @@ def _con_latidos(generador, cada=8.0):
         yield evento
 
 
-def _generar_eventos_validacion(tmp, rutas, candidato, categoria_por_ruta=None):
+def _resumen_de_recepcion(nombre, folio, procesados, categoria_por_ruta, originales_por_ruta=None):
+    """Texto de la pantalla final de la carga individual: folio, lista de lo
+    que se recibió (y qué no se pudo leer) y qué documentos obligatorios no se
+    subieron. El candidato puede tomarle captura, y el equipo de reclutamiento
+    puede buscar el folio en Documentos."""
+    etiquetas = {campo: etiqueta for campo, etiqueta, _ob in CAMPOS_DOCUMENTOS}
+    lineas = [f"Listo: se recibió el expediente de {nombre}.", f"Folio: {folio}"]
+    lineas.append("")
+    lineas.append(f"Documentos recibidos ({len(procesados)}):")
+    originales_por_ruta = originales_por_ruta or {}
+    for ruta, fila in procesados[:25]:
+        campo = (categoria_por_ruta.get(ruta) or "").lower()
+        etiqueta = etiquetas.get(campo, "Otro documento")
+        marca = "" if fila.get("legible") else "  (no se pudo leer: vuelve a enviarlo en PDF o con una foto más nítida)"
+        # Si era una imagen convertida a PDF, se muestra el nombre que el candidato subió.
+        archivo = os.path.basename(originales_por_ruta.get(ruta, ruta))
+        lineas.append(f"- {etiqueta}: {archivo}{marca}")
+    if len(procesados) > 25:
+        lineas.append(f"- ... y {len(procesados) - 25} más")
+    recibidos = {(categoria_por_ruta.get(ruta) or "").lower() for ruta, _f in procesados}
+    faltan = [etiqueta for campo, etiqueta, obligatorio in CAMPOS_DOCUMENTOS
+              if obligatorio and campo not in recibidos]
+    if faltan:
+        lineas.append("")
+        lineas.append("Faltan documentos obligatorios: " + ", ".join(faltan) + ". Envíalos de nuevo con el formulario completo o avisa al equipo de reclutamiento.")
+    lineas.append("")
+    lineas.append("Toma captura de esta pantalla por si necesitas confirmar tu envío. "
+                  "Ya puedes cerrar esta página; el equipo de reclutamiento lo revisará. "
+                  "El formulario está listo para el siguiente candidato.")
+    return "\n".join(lineas)
+
+
+def _generar_eventos_validacion(tmp, rutas, candidato, categoria_por_ruta=None, originales_por_ruta=None):
     """Generador que hace todo el trabajo (OCR + Excel) y va cediendo (yield)
     un evento de progreso por cada documento, todo DENTRO de la misma
     petición HTTP de /validar (por eso se manda como Server-Sent Events en
@@ -1345,6 +1447,7 @@ def _generar_eventos_validacion(tmp, rutas, candidato, categoria_por_ruta=None):
         yield _evento_sse({"tipo": "progreso", "hecho": hecho, "total": total, "archivo_actual": "Iniciando..."})
 
         filas = []
+        procesados = []  # [(ruta, fila)] de lo que sí se reporta; alimenta el resumen final
         for ruta in rutas:
             t0 = time.time()
             nombre_doc = os.path.basename(ruta)
@@ -1362,6 +1465,7 @@ def _generar_eventos_validacion(tmp, rutas, candidato, categoria_por_ruta=None):
             print(f"[validar]   listo {nombre_doc} ({time.time() - t0:.1f}s)", file=sys.stderr, flush=True)
             if fila.get("categoria_clave") != ve.ACTA_IGNORADA:  # el acta ya no se pide ni se reporta
                 filas.append(fila)
+                procesados.append((ruta, fila))
             hecho += 1
             yield _evento_sse({"tipo": "progreso", "hecho": hecho, "total": total, "archivo_actual": nombre_doc})
 
@@ -1371,36 +1475,72 @@ def _generar_eventos_validacion(tmp, rutas, candidato, categoria_por_ruta=None):
         salida = os.path.join(tmp, "expediente.xlsx")
         ve.generar_excel(candidato, filas, checklist, extra, salida)
 
-        nombre_interno = guardar_expediente_individual(salida, nombre)
-        print(f"[validar] expediente de '{nombre}' guardado como '{nombre_interno}'", file=sys.stderr, flush=True)
+        # Se guarda el Excel y se COMPRUEBA, volviéndolo a consultar en el
+        # almacén, que de verdad quedó (mismo tamaño). Hasta que eso se
+        # cumple no se le dice "Listo" al candidato; si falla, se reintenta
+        # y, si sigue fallando, se le avisa para que vuelva a enviar.
+        tam_excel = os.path.getsize(salida)
+        nombre_interno = None
+        for intento in range(1, 4):
+            candidato_interno = None
+            try:
+                candidato_interno = guardar_expediente_individual(salida, nombre)
+                if verificar_guardado(candidato_interno, tam_excel):
+                    nombre_interno = candidato_interno
+                    break
+                print(f"[validar] AVISO: el expediente de '{nombre}' no se pudo verificar en el almacén "
+                      f"(intento {intento}/3)", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"[validar] AVISO: falló el guardado del expediente de '{nombre}' (intento {intento}/3): {e}",
+                      file=sys.stderr, flush=True)
+            if intento < 3:
+                time.sleep(1.5 * intento)
+        if not nombre_interno:
+            raise RuntimeError(
+                "No se pudo guardar tu expediente en el servidor. Inténtalo de nuevo en unos minutos; "
+                "si vuelve a pasar, avisa al equipo de reclutamiento.")
+        print(f"[validar] expediente de '{nombre}' guardado como '{nombre_interno}' (verificado)", file=sys.stderr, flush=True)
 
-        # Además del Excel, se guarda un ZIP con los documentos PDF
-        # originales que subió el candidato (rutas, todavía vivos aquí
-        # porque el "finally" que los borra corre hasta después de este
-        # bloque). Si algo sale mal empaquetándolos NO se interrumpe el
-        # flujo -el Excel del expediente, que es lo más importante, ya
-        # quedó guardado bien-, solo se reporta en el log del servidor.
-        try:
-            nombre_interno_zip = guardar_documentos_originales(rutas, nombre, nombre_interno)
-            print(
-                f"[validar] documentos originales de '{nombre}' guardados como '{nombre_interno_zip}'",
-                file=sys.stderr, flush=True,
-            )
-        except Exception as e:
-            print(
-                f"[validar] no se pudieron guardar los documentos originales de '{nombre}': {e}",
-                file=sys.stderr, flush=True,
-            )
+        # Además del Excel, se guarda un ZIP con los documentos originales
+        # que subió el candidato (los archivos tal como los subió: si mandó
+        # una foto o captura, va la imagen y no el PDF convertido). Los
+        # archivos siguen vivos aquí porque el "finally" que los borra corre
+        # hasta después de este bloque. Si algo sale mal empaquetándolos NO
+        # se interrumpe el flujo -el Excel del expediente, que es lo más
+        # importante, ya quedó guardado y verificado-, solo se reporta en el
+        # log del servidor.
+        originales_por_ruta = originales_por_ruta or {}
+        rutas_zip = [originales_por_ruta.get(r, r) for r in rutas]
+        zip_guardado = False
+        for intento in range(1, 3):
+            try:
+                nombre_interno_zip = guardar_documentos_originales(rutas_zip, nombre, nombre_interno)
+                if verificar_guardado(nombre_interno_zip):
+                    zip_guardado = True
+                    print(
+                        f"[validar] documentos originales de '{nombre}' guardados como '{nombre_interno_zip}' (verificado)",
+                        file=sys.stderr, flush=True,
+                    )
+                    break
+                print(f"[validar] AVISO: el ZIP de '{nombre}' no se pudo verificar (intento {intento}/2)",
+                      file=sys.stderr, flush=True)
+            except Exception as e:
+                print(
+                    f"[validar] no se pudieron guardar los documentos originales de '{nombre}' (intento {intento}/2): {e}",
+                    file=sys.stderr, flush=True,
+                )
+        if not zip_guardado:
+            print(f"[validar] AVISO: el expediente de '{nombre}' quedó SIN ZIP de documentos originales",
+                  file=sys.stderr, flush=True)
 
+        folio = folio_de_expediente(nombre_interno)
         hecho = total
         yield _evento_sse({
             "tipo": "listo",
             "hecho": hecho,
             "total": total,
-            "mensaje": (
-                f"Listo: se recibió el expediente de {nombre}. Ya puedes cerrar esta página; "
-                "el equipo de reclutamiento lo revisará. El formulario está listo para el siguiente candidato."
-            ),
+            "folio": folio,
+            "mensaje": _resumen_de_recepcion(nombre, folio, procesados, categoria_por_ruta, originales_por_ruta),
         })
 
         print(f"[validar] expediente de '{nombre}' listo", file=sys.stderr, flush=True)
@@ -1494,6 +1634,41 @@ def _staging_bajar_y_borrar(token, dir_destino):
     else:
         shutil.rmtree(os.path.join(STAGING_LOCAL_DIR, token), ignore_errors=True)
     return resultado
+
+
+def _convertir_imagenes_a_pdf(rutas, categoria_por_ruta):
+    """Los archivos que no son PDF pero sí imágenes (fotos o capturas de
+    pantalla en JPG/PNG...) se convierten a un PDF de una página para que el
+    resto del validador (texto, OCR) los pueda leer. Actualiza
+    categoria_por_ruta para que el PDF nuevo conserve el campo del formulario
+    donde el candidato subió la imagen.
+
+    Regresa (rutas_a_procesar, originales_por_ruta, convertidas, sin_convertir):
+    originales_por_ruta mapea cada PDF nuevo a la imagen original, que es la
+    que se guarda en el ZIP de documentos originales; sin_convertir son los
+    nombres de archivos que no son PDF ni una imagen que se pueda abrir (por
+    ejemplo HEIC o un archivo dañado) y se dejan tal cual."""
+    nuevas, originales, convertidas, sin_convertir = [], {}, [], []
+    for ruta in rutas:
+        if ve.es_pdf(ruta):
+            nuevas.append(ruta)
+            continue
+        base = os.path.splitext(ruta)[0]
+        destino = base + ".pdf"
+        n = 2
+        while os.path.exists(destino):
+            destino = f"{base}_{n}.pdf"
+            n += 1
+        if ve.convertir_imagen_a_pdf(ruta, destino):
+            nuevas.append(destino)
+            originales[destino] = ruta
+            if ruta in categoria_por_ruta:
+                categoria_por_ruta[destino] = categoria_por_ruta.pop(ruta)
+            convertidas.append(os.path.basename(ruta))
+        else:
+            nuevas.append(ruta)
+            sin_convertir.append(os.path.basename(ruta))
+    return nuevas, originales, convertidas, sin_convertir
 
 
 @app.route("/subir_parte", methods=["POST"])
@@ -1613,8 +1788,23 @@ def validar():
         shutil.rmtree(tmp, ignore_errors=True)
         return f"Ocurrió un error recibiendo los documentos: {e}", 500
 
+    # Fotos y capturas (JPG/PNG...) -> PDF, para que se puedan leer. Si algo
+    # falla aquí no se interrumpe la carga: se sigue con los archivos tal cual.
+    originales_por_ruta = {}
+    try:
+        rutas, originales_por_ruta, convertidas, sin_convertir = _convertir_imagenes_a_pdf(rutas, categoria_por_ruta)
+        if convertidas:
+            print(f"[validar] '{nombre}': {len(convertidas)} imagen(es) convertida(s) a PDF: {', '.join(convertidas)}",
+                  file=sys.stderr, flush=True)
+        if sin_convertir:
+            print(f"[validar] AVISO '{nombre}': no se pudo convertir (no es PDF ni imagen legible): {', '.join(sin_convertir)}",
+                  file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"[validar] AVISO '{nombre}': falló la conversión de imágenes a PDF: {e}", file=sys.stderr, flush=True)
+
     respuesta = Response(
-        stream_with_context(_con_latidos(_generar_eventos_validacion(tmp, rutas, candidato, categoria_por_ruta))),
+        stream_with_context(_con_latidos(_generar_eventos_validacion(
+            tmp, rutas, candidato, categoria_por_ruta, originales_por_ruta))),
         mimetype="text/event-stream",
     )
     # Evita que algún proxy intermedio (nginx, el balanceador de Render/Cloud
